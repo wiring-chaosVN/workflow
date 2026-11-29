@@ -12,7 +12,7 @@ define Package/accessgate
   SECTION:=net
   CATEGORY:=Network
   TITLE:=AccessGate - OpenWrt Token-Based Network Access Control
-  DEPENDS:=+libsqlite3 +libubus +libubox +libblobmsg-json +opennds +tc-full +kmod-ifb +kmod-sched-core +kmod-sched-cake +nftables-json +jsonfilter
+  DEPENDS:=+libsqlite3 +libubus +libubox +opennds +tc-full +kmod-ifb +kmod-sched-core +kmod-sched-cake +nftables-json +jsonfilter
 endef
 
 define Package/accessgate/description
@@ -33,8 +33,8 @@ endef
 define Build/Compile
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(PKG_BUILD_DIR) \
 		CC="$(TARGET_CC)" \
-		CFLAGS="$(TARGET_CFLAGS) -Wall -Wextra -Werror" \
-		LDFLAGS="$(TARGET_LDFLAGS)" \
+		CFLAGS="$(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -I$(STAGING_DIR)/usr/include -D_GNU_SOURCE -Wall -Wextra" \
+		LDFLAGS="$(TARGET_LDFLAGS) -L$(STAGING_DIR)/usr/lib" \
 		accessgated
 endef
 

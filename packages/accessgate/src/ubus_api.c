@@ -2,9 +2,10 @@
 #include "policy.h"
 #include "time_sync.h"
 
-#include <libubox/blobmsg_json.h>
+#include <libubox/blobmsg.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 static struct ag_core *g_core = NULL;
 static struct blob_buf b;

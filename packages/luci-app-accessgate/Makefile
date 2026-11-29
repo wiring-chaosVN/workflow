@@ -22,6 +22,10 @@ define Package/luci-app-accessgate/description
   traffic control, UTC time synchronization, and audit logs).
 endef
 
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+endef
+
 define Build/Compile
 endef
 

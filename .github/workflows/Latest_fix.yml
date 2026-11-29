@@ -995,6 +995,8 @@ jobs:
             'CONFIG_NET_DSA=y' \
             'CONFIG_NET_DSA_TAG_MTK=y' \
             'CONFIG_PCS_MTK_LYNXI=y' \
+            'CONFIG_REGMAP_IRQ=y' \
+            'CONFIG_MEDIATEK_GE_PHY=y' \
             'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' \
             'CONFIG_MTD_SPLIT_TCLINUX_FW=y' \
             'CONFIG_DEVMEM=y' \
@@ -1004,6 +1006,9 @@ jobs:
           done
           grep -qxF 'CONFIG_NET_DSA=y' "$CONFIG"
           grep -qxF 'CONFIG_NET_DSA_TAG_MTK=y' "$CONFIG"
+          grep -qxF 'CONFIG_PCS_MTK_LYNXI=y' "$CONFIG"
+          grep -qxF 'CONFIG_REGMAP_IRQ=y' "$CONFIG"
+          grep -qxF 'CONFIG_MEDIATEK_GE_PHY=y' "$CONFIG"
           grep -qxF '# CONFIG_NET_DSA_MT7530 is not set' "$CONFIG"
           grep -qxF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$CONFIG"
           grep -qxF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$CONFIG"
@@ -1014,7 +1019,23 @@ jobs:
           set -eux
           PATCH_DIR="target/linux/econet/patches-6.18"
           PATCH_FILE="$PATCH_DIR/999-en751221-zboot-kernel-load-address.patch"
+          DSA_PATCH_FILE="$PATCH_DIR/990-en751221-mt7530-dsa-deps.patch"
           mkdir -p "$PATCH_DIR"
+          cat > "$DSA_PATCH_FILE" <<'PATCH'
+          --- a/net/dsa/Kconfig
+          +++ b/net/dsa/Kconfig
+          @@ -101,5 +101,7 @@
+           config NET_DSA_TAG_MTK
+           	tristate "Tag driver for Mediatek switches"
+          +	select PCS_MTK_LYNXI
+          +	select REGMAP_IRQ
+           	help
+           	  Say Y or M if you want to enable support for tagging frames for
+           	  Mediatek switches.
+          PATCH
+          grep -Fq 'select PCS_MTK_LYNXI' "$DSA_PATCH_FILE"
+          grep -Fq 'select REGMAP_IRQ' "$DSA_PATCH_FILE"
+
           cat > "$PATCH_FILE" <<'PATCH'
           --- a/arch/mips/econet/Platform
           +++ b/arch/mips/econet/Platform
@@ -1465,6 +1486,7 @@ jobs:
               sha256sum target/linux/econet/dts/en751221.dtsi
               sha256sum target/linux/econet/dts/en751221_generic.dts
               sha256sum target/linux/econet/en751221/config-6.18
+              sha256sum target/linux/econet/patches-6.18/990-en751221-mt7530-dsa-deps.patch
               sha256sum target/linux/econet/patches-6.18/999-en751221-zboot-kernel-load-address.patch
               sha256sum target/linux/econet/image/en751221.mk
               sha256sum target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_tclinux.c
@@ -1498,6 +1520,7 @@ jobs:
           key: ${{ env.BUILD_CACHE_KEY }}
           restore-keys: |
             ${{ runner.os }}-openwrt-en751221-ac1000hi-p2-${{ env.OPENWRT_REV }}-${{ env.FEEDS_REV_HASH }}-
+            ${{ runner.os }}-openwrt-en751221-ac1000hi-p2-${{ env.OPENWRT_REV }}-
 
       - name: Prepare and verify EN751221 zboot placement
         shell: bash
@@ -1524,6 +1547,12 @@ jobs:
 
           KERNEL_CONFIG="$(find build_dir/target-*/linux-econet_en751221/linux-*/ -maxdepth 1 -name .config -type f -print | head -n 1)"
           test -n "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_NET_DSA=y' "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_NET_DSA_TAG_MTK=y' "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_PCS_MTK_LYNXI=y' "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_REGMAP_IRQ=y' "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_MEDIATEK_GE_PHY=y' "$KERNEL_CONFIG"
+          grep -qxF '# CONFIG_NET_DSA_MT7530 is not set' "$KERNEL_CONFIG"
           grep -qxF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$KERNEL_CONFIG"
           grep -qxF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$KERNEL_CONFIG"
 
@@ -1554,6 +1583,9 @@ jobs:
         shell: bash
         run: |
           set -eux
+          make -j$(($(nproc)+1)) target/linux/compile V=s
+          make -j$(($(nproc)+1)) package/kernel/linux/compile V=s
+          make -j$(($(nproc)+1)) package/kernel/econet-eth/compile V=s
           make -j$(($(nproc)+1)) V=s
 
       - name: Save OpenWrt build tree
