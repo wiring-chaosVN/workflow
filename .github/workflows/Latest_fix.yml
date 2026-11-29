@@ -1,0 +1,1631 @@
+name: Build EN751221 256M AC1000HI (Full - Cascaded DSA, DBDC WiFi, GPIO, WireGuard, AccessGate)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout OpenWrt
+        uses: actions/checkout@v4
+        with:
+          repository: openwrt/openwrt
+          ref: main
+          fetch-depth: 1
+
+      - name: Record OpenWrt revision
+        shell: bash
+        run: |
+          set -eux
+          OPENWRT_REV="$(git rev-parse HEAD)"
+          echo "OPENWRT_REV=$OPENWRT_REV" >> "$GITHUB_ENV"
+          echo "OpenWrt revision: $OPENWRT_REV"
+
+      - name: Checkout CI repo (local patches and overlay)
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -eux
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache
+          df -h
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libssl-dev python3 python3-setuptools \
+            python3-pip rsync unzip zlib1g-dev file wget curl xsltproc
+
+      - name: Configure OpenNDS routing feed
+        shell: bash
+        run: |
+          set -eux
+          if grep -q '^src-git routing ' feeds.conf.default; then
+            sed -i 's#^src-git routing .*#src-git routing https://github.com/openNDS/openwrt-routing.git#' feeds.conf.default
+          else
+            printf '%s\n' 'src-git routing https://github.com/openNDS/openwrt-routing.git' >> feeds.conf.default
+          fi
+          grep -qxF 'src-git routing https://github.com/openNDS/openwrt-routing.git' feeds.conf.default
+
+      - name: Restore OpenWrt downloads and feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dl
+            feeds
+          key: ${{ runner.os }}-openwrt-downloads-${{ env.OPENWRT_REV }}-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            ${{ runner.os }}-openwrt-downloads-
+
+      - name: Update and install required OpenWrt feeds
+        shell: bash
+        run: |
+          set -eux
+          ./scripts/feeds update packages
+          ./scripts/feeds update luci
+          ./scripts/feeds update routing
+
+          ./scripts/feeds install -a -p packages
+          ./scripts/feeds install -a -p luci
+          ./scripts/feeds install -a -p routing
+
+          test -d feeds/packages
+          test -d feeds/luci
+          test -d feeds/routing
+
+          FEEDS_REV_HASH="$(
+            {
+              git -C feeds/packages rev-parse HEAD
+              git -C feeds/luci rev-parse HEAD
+              git -C feeds/routing rev-parse HEAD
+            } | sha256sum | cut -d' ' -f1
+          )"
+          echo "FEEDS_REV_HASH=$FEEDS_REV_HASH" >> "$GITHUB_ENV"
+          echo "Feeds revision hash: $FEEDS_REV_HASH"
+
+      - name: Save OpenWrt downloads and feeds
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dl
+            feeds
+          key: ${{ runner.os }}-openwrt-downloads-${{ env.OPENWRT_REV }}-${{ hashFiles('feeds.conf.default') }}
+
+      - name: Configure Cascaded MT7530 DSA econet-eth driver
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p package/kernel/econet-eth
+          cat > package/kernel/econet-eth/Makefile <<'EOF'
+          include $(TOPDIR)/rules.mk
+
+          PKG_NAME:=econet-eth
+          PKG_RELEASE:=1
+
+          PKG_SOURCE_PROTO:=git
+          PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
+          PKG_MIRROR_HASH:=skip
+          PKG_SOURCE_DATE:=2026-08-01
+          PKG_SOURCE_VERSION:=d08094fbecfc7438fb371ee62c34faccfac17a03
+
+          include $(INCLUDE_DIR)/kernel.mk
+          include $(INCLUDE_DIR)/package.mk
+
+          define KernelPackage/econet-eth
+            SUBMENU:=Network Devices
+            TITLE:=EcoNet EN751221 Ethernet + Cascaded MT7530 DSA Driver
+            DEPENDS:=@TARGET_econet +kmod-dsa
+            FILES:= \
+              $(PKG_BUILD_DIR)/econet-eth.ko \
+              $(PKG_BUILD_DIR)/mt7530.ko \
+              $(PKG_BUILD_DIR)/mt7530-mdio.ko \
+              $(PKG_BUILD_DIR)/mt7530-mmio.ko
+            AUTOLOAD:=$(call AutoLoad,90,econet-eth mt7530 mt7530-mdio mt7530-mmio)
+          endef
+
+          define KernelPackage/econet-eth/description
+            EcoNet EN751221 Ethernet driver with the MT7530 DSA and cascaded-MCM switch drivers.
+          endef
+
+          define Build/Prepare
+          	$(call Build/Prepare/Default)
+          endef
+
+          define Build/Compile
+          	$(KERNEL_MAKE) M=$(PKG_BUILD_DIR) CONFIG_NET_DSA_MT7530_EXT=y modules
+          endef
+
+          $(eval $(call KernelPackage,econet-eth))
+          EOF
+          grep -q 'PKG_SOURCE_VERSION:=d08094fbecfc7438fb371ee62c34faccfac17a03' package/kernel/econet-eth/Makefile
+          grep -q 'CONFIG_NET_DSA_MT7530_EXT=y' package/kernel/econet-eth/Makefile
+          grep -q 'mt7530-mmio.ko' package/kernel/econet-eth/Makefile
+
+      - name: Apply local econet-eth patches (extra)
+        shell: bash
+        run: |
+          set -eux
+          shopt -s nullglob
+          patches=(ci/patches/*.patch)
+          if [ "${#patches[@]}" -eq 0 ]; then
+            echo "No local patches in ci/patches, skipping"
+            exit 0
+          fi
+          test -d package/kernel/econet-eth
+          mkdir -p package/kernel/econet-eth/patches
+          cp -v "${patches[@]}" package/kernel/econet-eth/patches/
+
+      - name: Patch EN751221 DTSI for Cascaded MT7530 DSA
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          DTS="target/linux/econet/dts/en751221.dtsi"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("target/linux/econet/dts/en751221.dtsi")
+          s = p.read_text()
+
+          # 1. Shrink ethernet@1fb50000 register window so mt7530-mmio owns 0x1fb58000..0x1fb5ffff.
+          if "reg = <0x1fb50000 0x10000>;" not in s:
+              raise SystemExit("could not find ethernet@1fb50000 0x10000 reg")
+          s = s.replace("reg = <0x1fb50000 0x10000>;", "reg = <0x1fb50000 0x8000>;", 1)
+
+          # 2. Remove EN751221_GSW_RST from ethernet@1fb50000 (it acquires exclusive array reset),
+          #    so switch@1fb58000 (mt7530-mmio) can claim EN751221_GSW_RST without -EBUSY.
+          s, n_rst = re.subn(r'\n\s*<&scuclk EN751221_GSW_RST>,', '', s, count=1)
+          if n_rst != 1:
+              raise SystemExit("could not remove EN751221_GSW_RST from ethernet@1fb50000")
+          s, n_rnm = re.subn(r'\s*"gsw",\s*\n\s*', ' ', s, count=1)
+          if n_rnm != 1:
+              raise SystemExit("could not remove gsw reset-name from ethernet@1fb50000")
+
+          # 3. Replace internal mdio-bus inside ethernet@1fb50000 with sibling cascaded switch@1fb58000.
+          switch_block = (
+              '\n\t};\n\n'
+              '\tswitch: switch@1fb58000 {\n'
+              '\t\tcompatible = "econet,en751221-switch";\n'
+              '\t\treg = <0x1fb58000 0x8000>;\n'
+              '\t\tresets = <&scuclk EN751221_GSW_RST>;\n'
+              '\t\tstatus = "okay";\n'
+              '\t\tdsa,member = <0 0>;\n\n'
+              '\t\tports {\n'
+              '\t\t\t#address-cells = <1>;\n'
+              '\t\t\t#size-cells = <0>;\n\n'
+              '\t\t\tondie_port5: port@5 {\n'
+              '\t\t\t\treg = <5>;\n'
+              '\t\t\t\tphy-mode = "trgmii";\n'
+              '\t\t\t\tlink = <&mcm_port6>;\n\n'
+              '\t\t\t\tfixed-link {\n'
+              '\t\t\t\t\tspeed = <1000>;\n'
+              '\t\t\t\t\tfull-duplex;\n'
+              '\t\t\t\t};\n'
+              '\t\t\t};\n\n'
+              '\t\t\tport@6 {\n'
+              '\t\t\t\treg = <6>;\n'
+              '\t\t\t\tlabel = "cpu";\n'
+              '\t\t\t\tethernet = <&gmac0>;\n'
+              '\t\t\t\tphy-mode = "internal";\n\n'
+              '\t\t\t\tfixed-link {\n'
+              '\t\t\t\t\tspeed = <1000>;\n'
+              '\t\t\t\t\tfull-duplex;\n'
+              '\t\t\t\t};\n'
+              '\t\t\t};\n'
+              '\t\t};\n\n'
+              '\t\tmdio: mdio {\n'
+              '\t\t\t#address-cells = <1>;\n'
+              '\t\t\t#size-cells = <0>;\n\n'
+              '\t\t\tswitch0: switch@1f {\n'
+              '\t\t\t\tcompatible = "econet,en751221-gswitch";\n'
+              '\t\t\t\treg = <0x1f>;\n'
+              '\t\t\t\tdsa,member = <0 1>;\n\n'
+              '\t\t\t\t#address-cells = <1>;\n'
+              '\t\t\t\t#size-cells = <0>;\n\n'
+              '\t\t\t\tports {\n'
+              '\t\t\t\t\t#address-cells = <1>;\n'
+              '\t\t\t\t\t#size-cells = <0>;\n\n'
+              '\t\t\t\t\tgsw_port1: port@1 {\n'
+              '\t\t\t\t\t\treg = <1>;\n'
+              '\t\t\t\t\t\tlabel = "lan1";\n'
+              '\t\t\t\t\t\tphy-mode = "gmii";\n'
+              '\t\t\t\t\t\tphy-handle = <&gsw_phy1>;\n'
+              '\t\t\t\t\t\tstatus = "okay";\n'
+              '\t\t\t\t\t};\n\n'
+              '\t\t\t\t\tgsw_port2: port@2 {\n'
+              '\t\t\t\t\t\treg = <2>;\n'
+              '\t\t\t\t\t\tlabel = "lan2";\n'
+              '\t\t\t\t\t\tphy-mode = "gmii";\n'
+              '\t\t\t\t\t\tphy-handle = <&gsw_phy2>;\n'
+              '\t\t\t\t\t\tstatus = "okay";\n'
+              '\t\t\t\t\t};\n\n'
+              '\t\t\t\t\tgsw_port3: port@3 {\n'
+              '\t\t\t\t\t\treg = <3>;\n'
+              '\t\t\t\t\t\tlabel = "lan3";\n'
+              '\t\t\t\t\t\tphy-mode = "gmii";\n'
+              '\t\t\t\t\t\tphy-handle = <&gsw_phy3>;\n'
+              '\t\t\t\t\t\tstatus = "okay";\n'
+              '\t\t\t\t\t};\n\n'
+              '\t\t\t\t\tgsw_port4: port@4 {\n'
+              '\t\t\t\t\t\treg = <4>;\n'
+              '\t\t\t\t\t\tlabel = "lan4";\n'
+              '\t\t\t\t\t\tphy-mode = "gmii";\n'
+              '\t\t\t\t\t\tphy-handle = <&gsw_phy4>;\n'
+              '\t\t\t\t\t\tstatus = "okay";\n'
+              '\t\t\t\t\t};\n\n'
+              '\t\t\t\t\tmcm_port6: port@6 {\n'
+              '\t\t\t\t\t\treg = <6>;\n'
+              '\t\t\t\t\t\tphy-mode = "trgmii";\n'
+              '\t\t\t\t\t\tlink = <&ondie_port5>;\n\n'
+              '\t\t\t\t\t\tfixed-link {\n'
+              '\t\t\t\t\t\t\tspeed = <1000>;\n'
+              '\t\t\t\t\t\t\tfull-duplex;\n'
+              '\t\t\t\t\t\t};\n'
+              '\t\t\t\t\t};\n'
+              '\t\t\t\t};\n\n'
+              '\t\t\t\tmdio {\n'
+              '\t\t\t\t\t#address-cells = <1>;\n'
+              '\t\t\t\t\t#size-cells = <0>;\n\n'
+              '\t\t\t\t\tgsw_phy1: ethernet-phy@1 {\n'
+              '\t\t\t\t\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
+              '\t\t\t\t\t\treg = <1>;\n'
+              '\t\t\t\t\t};\n\n'
+              '\t\t\t\t\tgsw_phy2: ethernet-phy@2 {\n'
+              '\t\t\t\t\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
+              '\t\t\t\t\t\treg = <2>;\n'
+              '\t\t\t\t\t};\n\n'
+              '\t\t\t\t\tgsw_phy3: ethernet-phy@3 {\n'
+              '\t\t\t\t\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
+              '\t\t\t\t\t\treg = <3>;\n'
+              '\t\t\t\t\t};\n\n'
+              '\t\t\t\t\tgsw_phy4: ethernet-phy@4 {\n'
+              '\t\t\t\t\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
+              '\t\t\t\t\t\treg = <4>;\n'
+              '\t\t\t\t\t};\n'
+              '\t\t\t\t};\n'
+              '\t\t\t};\n'
+              '\t\t};\n'
+              '\t};\n\n\tpciecfg:'
+          )
+
+          s, n = re.subn(
+              r'\n\t+\s*mdio:\s*mdio-bus\s*\{.*?\n\t\};\n\n\tpciecfg:',
+              switch_block,
+              s,
+              count=1,
+              flags=re.S,
+          )
+          if n != 1:
+              raise SystemExit("could not replace old EN751221 ethernet mdio-bus block")
+
+          p.write_text(s)
+          PY
+
+          grep -q 'reg = <0x1fb50000 0x8000>;' "$DTS"
+          ! sed -n '/ethernet@1fb50000/,/switch@1fb58000/p' "$DTS" | grep -q 'EN751221_GSW_RST'
+          grep -q 'compatible = "econet,en751221-switch";' "$DTS"
+          grep -q 'compatible = "econet,en751221-gswitch";' "$DTS"
+          ! grep -q 'mediatek,mcm' "$DTS"
+          grep -q 'dsa,member = <0 0>;' "$DTS"
+          grep -q 'dsa,member = <0 1>;' "$DTS"
+          grep -q 'link = <&mcm_port6>;' "$DTS"
+          grep -q 'link = <&ondie_port5>;' "$DTS"
+          grep -q 'label = "lan1";' "$DTS"
+          grep -q 'label = "lan2";' "$DTS"
+          grep -q 'label = "lan3";' "$DTS"
+          grep -q 'label = "lan4";' "$DTS"
+          echo "EN751221 Cascaded DSA DTSI validation: OK"
+
+      - name: Patch EN751221 AC1000HI DTS (256M RAM, NAND nvmem, PCIe MT7615D, GPIO LEDs/Buttons)
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("target/linux/econet/dts/en751221_generic.dts")
+          s = p.read_text()
+
+          s = s.replace(
+              '#include "en751221.dtsi"\n',
+              '#include "en751221.dtsi"\n#include <dt-bindings/gpio/gpio.h>\n#include <dt-bindings/input/input.h>\n',
+              1,
+          )
+
+          s = s.replace(
+              'model = "Generic EN751221";',
+              'model = "FPT AC1000HI";',
+              1,
+          )
+
+          s = s.replace(
+              "reg = <0x00000000 0x4000000>;",
+              "reg = <0x00000000 0x10000000>;",
+              1,
+          )
+
+          s = s.replace(
+              "linux,usable-memory-range = <0x00020000 0x3fe0000>;",
+              "linux,usable-memory-range = <0x00020000 0x0ffe0000>;",
+              1,
+          )
+
+          gpio_root = """
+          \taliases {
+          \t\tled-boot = &led_status_green;
+          \t\tled-failsafe = &led_status_red;
+          \t\tled-running = &led_status_green;
+          \t\tled-upgrade = &led_status_red;
+          \t};
+
+          \tleds {
+          \t\tcompatible = "gpio-leds";
+
+          \t\tled_status_red: status-red {
+          \t\t\tlabel = "red:status";
+          \t\t\tgpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+          \t\t};
+
+          \t\tled_status_green: status-green {
+          \t\t\tlabel = "green:status";
+          \t\t\tgpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+          \t\t};
+
+          \t\tled_wlan_red: wlan-red {
+          \t\t\tlabel = "red:wlan";
+          \t\t\tgpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
+          \t\t};
+
+          \t\tled_wlan_green: wlan-green {
+          \t\t\tlabel = "green:wlan";
+          \t\t\tgpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+          \t\t};
+          \t};
+
+          \tkeys {
+          \t\tcompatible = "gpio-keys";
+
+          \t\treset {
+          \t\t\tlabel = "reset";
+          \t\t\tlinux,code = <KEY_RESTART>;
+          \t\t\tgpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+          \t\t};
+
+          \t\twps {
+          \t\t\tlabel = "wps";
+          \t\t\tlinux,code = <KEY_WPS_BUTTON>;
+          \t\t\tgpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
+          \t\t};
+          \t};
+          };
+          """
+
+          s, n_root = re.subn(r'\n\};\n\n&nand', "\n" + gpio_root + "\n&nand", s, count=1)
+          if n_root != 1:
+              raise SystemExit("Could not insert aliases/leds/keys into root node")
+
+          nand = """&nand {
+              status = "okay";
+
+              /*
+               * AC1000HI EN751221:
+               * NAND = 128 MiB
+               * eraseblock = 128 KiB
+               *
+               * RAWB  = 0x075e0000
+               * BMT   = 0x07fe0000
+               * reserve = 81 eraseblocks
+               */
+              econet,bmt;
+              econet,bbt-table-size = <1000>;
+              econet,assert-reserve-size = <81>;
+
+              partitions {
+                  compatible = "fixed-partitions";
+                  #address-cells = <1>;
+                  #size-cells = <1>;
+
+                  partition@0 {
+                      label = "bootloader";
+                      reg = <0x00000000 0x00040000>;
+                      read-only;
+
+                      nvmem-layout {
+                          compatible = "fixed-layout";
+                          #address-cells = <1>;
+                          #size-cells = <1>;
+
+                          macaddr_bootloader_ff48: macaddr@ff48 {
+                              compatible = "mac-base";
+                              reg = <0x0000ff48 0x00000006>;
+                              #nvmem-cell-cells = <1>;
+                          };
+                      };
+                  };
+
+                  partition@40000 {
+                      label = "romfile";
+                      reg = <0x00040000 0x00040000>;
+                      read-only;
+                  };
+
+                  partition@80000 {
+                      compatible = "openwrt,tclinux";
+                      label = "tclinux";
+                      reg = <0x00080000 0x01e00000>;
+                  };
+
+                  partition@1e80000 {
+                      label = "tclinux_slave";
+                      reg = <0x01e80000 0x01e00000>;
+                      read-only;
+                  };
+
+                  /* fpt_0 stores the 1024B live eFuse-merged MT7615D Wi-Fi EEPROM at offset 0. */
+                  fpt0: partition@3c80000 {
+                      label = "fpt_0";
+                      reg = <0x03c80000 0x00500000>;
+
+                      nvmem-layout {
+                          compatible = "fixed-layout";
+                          #address-cells = <1>;
+                          #size-cells = <1>;
+
+                          eeprom_fpt0: eeprom@0 {
+                              reg = <0x00000000 0x00000400>;
+                          };
+                      };
+                  };
+
+                  /* fpt_1 is writable storage (used by ethfix hotfix helper if needed). */
+                  fpt1: partition@4180000 {
+                      label = "fpt_1";
+                      reg = <0x04180000 0x00500000>;
+                  };
+
+                  /*
+                   * Preserve recovered ROMFILE backup /
+                   * metadata / RAWB region.
+                   *
+                   * 0x04680000 -> 0x07540000
+                   * = 0x02ec0000
+                   */
+                  partition@4680000 {
+                      label = "rootfs_data";
+                      reg = <0x04680000 0x02ec0000>;
+                  };
+              };
+          };
+          """
+
+          s, count = re.subn(
+              r"&nand\s*\{.*?\n\};\n\n&gmac0",
+              nand + "\n&gmac0",
+              s,
+              count=1,
+              flags=re.S,
+          )
+          if count != 1:
+              raise SystemExit("Could not replace &nand block")
+
+          s, count_gmac = re.subn(
+              r"&gmac0\s*\{.*?\n\};",
+              """&gmac0 {
+              status = "okay";
+              nvmem-cells = <&macaddr_bootloader_ff48 0>;
+              nvmem-cell-names = "mac-address";
+          };""",
+              s,
+              count=1,
+              flags=re.S,
+          )
+          if count_gmac != 1:
+              raise SystemExit("Could not replace &gmac0 block")
+
+          s += """
+          &gpio0 {
+              bosa-tx-disable {
+                  gpio-hog;
+                  gpios = <16 GPIO_ACTIVE_HIGH>;
+                  output-high;
+                  line-name = "bosa-tx-disable";
+              };
+          };
+
+          &pcie1 {
+              status = "okay";
+          };
+
+          &slot1 {
+              wifi@0,0 {
+                  compatible = "mediatek,mt76";
+                  reg = <0x0000 0 0 0 0>;
+                  nvmem-cells = <&eeprom_fpt0>, <&macaddr_bootloader_ff48 0>;
+                  nvmem-cell-names = "eeprom", "mac-address";
+              };
+          };
+          """
+
+          p.write_text(s)
+          PY
+
+          DTS="target/linux/econet/dts/en751221_generic.dts"
+
+          grep -q 'econet,bmt;' "$DTS"
+          grep -q 'econet,bbt-table-size = <1000>;' "$DTS"
+          grep -q 'econet,assert-reserve-size = <81>;' "$DTS"
+          grep -q 'reg = <0x00000000 0x10000000>;' "$DTS"
+          grep -q 'linux,usable-memory-range = <0x00020000 0x0ffe0000>;' "$DTS"
+          grep -q 'macaddr_bootloader_ff48: macaddr@ff48' "$DTS"
+          grep -q 'eeprom_fpt0: eeprom@0' "$DTS"
+          grep -q 'bosa-tx-disable' "$DTS"
+          grep -q 'gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;' "$DTS"
+          grep -q 'gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;' "$DTS"
+          grep -q '&pcie1 {' "$DTS"
+          grep -q '&slot1 {' "$DTS"
+          grep -q 'nvmem-cells = <&eeprom_fpt0>, <&macaddr_bootloader_ff48 0>;' "$DTS"
+          echo "EN751221 AC1000HI DTS validation: OK"
+
+      - name: Apply external CI inputs (patches, DTS fragments, rootfs overlay)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          shopt -s nullglob
+          DTS='target/linux/econet/dts/en751221_generic.dts'
+          for f in ci/kernel-patches/*.patch; do
+            cp -v "$f" target/linux/econet/patches-6.18/
+          done
+          for f in ci/dts.d/*.dtsi; do
+            printf '\n/* from %s */\n' "$f" >> "$DTS"
+            cat "$f" >> "$DTS"
+          done
+          if [ -d ci/overlay ]; then
+            mkdir -p files
+            cp -a ci/overlay/. files/
+          fi
+          test -s files/usr/share/ac1000hi/mt7615_eeprom.bin
+
+      - name: Install Wi-Fi EEPROM flashing helper
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p files/usr/sbin
+          cat > files/usr/sbin/flash-wifi-eeprom <<'EOF'
+          #!/bin/sh
+          # Usage: flash-wifi-eeprom [EEPROM.bin]
+          # Writes the MT7615 EEPROM image into mtd "fpt_0" (read by mt76 at boot). Reboot afterwards.
+          set -eu
+          F="${1:-/usr/share/ac1000hi/mt7615_eeprom.bin}"
+          [ -f "$F" ] || { echo "usage: $0 [EEPROM.bin]" >&2; exit 2; }
+          SIZE=$(wc -c < "$F")
+          if [ "$SIZE" -lt 1024 ] || [ "$SIZE" -gt 65536 ]; then
+              echo "unexpected size: $SIZE bytes" >&2; exit 2
+          fi
+          HDR=$(hexdump -n 2 -C "$F" | head -n1 | awk '{print $2 $3}')
+          [ "$HDR" = "1576" ] || { echo "file does not start with 15 76 (MT7615), got: $HDR" >&2; exit 2; }
+          grep -q '"fpt_0"' /proc/mtd || { echo 'mtd fpt_0 not found' >&2; exit 1; }
+          mtd erase fpt_0
+          mtd write "$F" fpt_0
+          mtd verify "$F" fpt_0
+          echo "Wrote $SIZE bytes to fpt_0. Reboot to load the new EEPROM."
+          EOF
+          chmod 755 files/usr/sbin/flash-wifi-eeprom
+          sh -n files/usr/sbin/flash-wifi-eeprom
+
+      - name: Install Ethernet hotfix loader (fpt_1) and diagnostics (ethdiag)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p files/usr/sbin files/usr/share/ethfix files/etc/init.d files/etc/rc.d
+
+          cat > files/usr/share/ethfix/lib.sh <<'ETHFIX_LIB_EOF'
+          # Helpers available to the hotfix script stored in fpt_1.
+          SW_BASE=0x1FB58000
+          sw_r() { devmem $((SW_BASE + $1)) 32; }
+          sw_w() { devmem $((SW_BASE + $1)) 32 "$2"; }
+          sw_rmw() {
+              _cur=$(devmem $((SW_BASE + $1)) 32)
+              _new=$(( (_cur & ~$2) | ($3 & $2) ))
+              devmem $((SW_BASE + $1)) 32 "$(printf '0x%08x' "$_new")"
+          }
+          ETHFIX_LIB_EOF
+
+          cat > files/usr/share/ethfix/example.sh <<'ETHFIX_EX_EOF'
+          # Example hotfix script for: ethfix flash /usr/share/ethfix/example.sh
+          # Runs as root. $STAGE is "early" (before network) or "late" (end of boot).
+          [ "$STAGE" = late ] && sw_r 0x3600
+          ETHFIX_EX_EOF
+
+          cat > files/usr/sbin/ethfix <<'ETHFIX_EOF'
+          #!/bin/sh
+          # ethfix - Ethernet/switch hotfix script stored in mtd "fpt_1" (no rebuild needed).
+          PART=fpt_1
+          MAGIC=ETHFIX1
+          MAXLEN=32768
+          LIB="${ETHFIX_LIB:-/usr/share/ethfix/lib.sh}"
+          RUN="${ETHFIX_RUN:-/tmp/ethfix}"
+
+          log() { echo "ethfix: $*"; logger -t ethfix "$*" 2>/dev/null || true; }
+          die() { echo "ethfix: $*" >&2; exit 1; }
+          mtd_name() { awk -F'[:"]' -v p="$PART" '$3 == p { print $1 }' /proc/mtd; }
+
+          extract() {
+              mkdir -p "$RUN"
+              if [ -n "${ETHFIX_RAWFILE:-}" ]; then
+                  cp "$ETHFIX_RAWFILE" "$RUN/raw" || return 1
+              else
+                  dev="$(mtd_name)"
+                  [ -n "$dev" ] || return 1
+                  dd if="/dev/$dev" of="$RUN/raw" bs=1024 count=64 2>/dev/null || return 1
+              fi
+              [ "$(head -c 16 "$RUN/raw" 2>/dev/null | head -n 1 | tr -d '\000')" = "$MAGIC" ] || return 2
+              len="$(sed -n 2p "$RUN/raw" 2>/dev/null | head -c 12)"
+              sum="$(sed -n 3p "$RUN/raw" 2>/dev/null | head -c 64)"
+              case "$len" in ''|*[!0-9]*) return 3 ;; esac
+              [ "$len" -ge 1 ] && [ "$len" -le "$MAXLEN" ] || return 3
+              hdr="$(head -n 3 "$RUN/raw" | wc -c)"
+              dd if="$RUN/raw" of="$RUN/body.sh" bs=1 skip="$hdr" count="$len" 2>/dev/null
+              [ "$(sha256sum "$RUN/body.sh" | cut -d' ' -f1)" = "$sum" ] || return 4
+              return 0
+          }
+
+          do_apply() {
+              stage="${1:-early}"
+              if grep -q 'ethfix=off' /proc/cmdline 2>/dev/null; then
+                  log "disabled by kernel command line"; return 0
+              fi
+              extract; rc=$?
+              case "$rc" in
+                  0) ;;
+                  2) log "no hotfix stored in $PART"; return 0 ;;
+                  *) log "invalid hotfix in $PART (code $rc), skipped"; return 0 ;;
+              esac
+              log "applying hotfix, stage=$stage"
+              if command -v timeout >/dev/null 2>&1; then T="timeout 30"; else T=""; fi
+              STAGE="$stage" $T sh -c '. "$1"; . "$2"' sh "$LIB" "$RUN/body.sh" \
+                  || log "hotfix script returned an error"
+              return 0
+          }
+
+          do_flash() {
+              F="${1-}"
+              [ -f "$F" ] || die "usage: ethfix flash FILE"
+              size="$(wc -c < "$F")"
+              [ "$size" -ge 1 ] && [ "$size" -le "$MAXLEN" ] || die "size must be 1..$MAXLEN bytes (got $size)"
+              sh -n "$F" || die "syntax error in $F, nothing written"
+              dev="$(mtd_name)"
+              [ -n "$dev" ] || die "mtd $PART not found"
+              mkdir -p "$RUN"
+              sum="$(sha256sum "$F" | cut -d' ' -f1)"
+              { echo "$MAGIC"; echo "$size"; echo "$sum"; cat "$F"; } > "$RUN/img"
+              mtd erase "$PART" && mtd write "$RUN/img" "$PART" && mtd verify "$RUN/img" "$PART" \
+                  || die "write to $PART failed"
+              echo "Wrote $size bytes to $PART. Test now: ethfix apply early; ethfix apply late"
+          }
+
+          case "${1-}" in
+              apply)  do_apply "${2-early}" ;;
+              flash)  do_flash "${2-}" ;;
+              clear)  mtd erase "$PART" ;;
+              status) extract; echo "ethfix status code: $? (0 ok, 2 empty, 3 bad length, 4 bad checksum, 1 read error)" ;;
+              show)   extract && cat "$RUN/body.sh" ;;
+              *)      sed -n '2,7p' "$0"; exit 2 ;;
+          esac
+          ETHFIX_EOF
+
+          cat > files/etc/init.d/ethfix <<'ETHFIX_INIT_EOF'
+          #!/bin/sh /etc/rc.common
+          START=19
+          start() { /usr/sbin/ethfix apply early; }
+          ETHFIX_INIT_EOF
+
+          cat > files/etc/init.d/ethfix-late <<'ETHFIX_INIT2_EOF'
+          #!/bin/sh /etc/rc.common
+          START=99
+          start() { /usr/sbin/ethfix apply late; }
+          ETHFIX_INIT2_EOF
+
+          cat > files/usr/sbin/ethdiag <<'ETHDIAG_EOF'
+          #!/bin/sh
+          # ethdiag - READ-ONLY EN751221 Cascaded DSA / Wi-Fi / GPIO / WireGuard diagnostics.
+          r() { devmem "$1" 32 2>/dev/null || echo "n/a"; }
+          echo "== SoC / Switch Identity =="
+          echo "chip_id    0x1FB00064 = $(r 0x1FB00064)"
+          echo "ondie_sw   0x1FB5FFFC = $(r 0x1FB5FFFC)"
+          echo "gpio_mux   0x1FA20108 = $(r 0x1FA20108)"
+          echo "== DSA & Network Interfaces =="
+          ip -d -br link 2>/dev/null || ip link
+          for n in eth0 lan1 lan2 lan3 lan4 br-lan br-guest wg0; do
+              [ -d "/sys/class/net/$n" ] || continue
+              printf '%-10s mac=%s carrier=%s oper=%s\n' "$n" \
+                  "$(cat /sys/class/net/$n/address 2>/dev/null || echo ?)" \
+                  "$(cat /sys/class/net/$n/carrier 2>/dev/null || echo ?)" \
+                  "$(cat /sys/class/net/$n/operstate 2>/dev/null || echo ?)"
+          done
+          echo "== Ethtool Link =="
+          for p in lan1 lan2 lan3 lan4; do
+              [ -d "/sys/class/net/$p" ] && { echo "--- $p ---"; ethtool "$p" 2>/dev/null | grep -E 'Speed|Duplex|Link detected|Supported'; }
+          done
+          echo "== MDIO Buses =="
+          mdio 2>&1 | head -n 20 || true
+          echo "== Wi-Fi / PCIe =="
+          iw dev 2>/dev/null || true
+          iw list 2>/dev/null | grep -E 'Wiphy|Band |Frequencies' | head -n 25 || true
+          echo "== LEDs & GPIOs =="
+          ls -1 /sys/class/leds 2>/dev/null || true
+          gpioinfo 2>/dev/null | grep -E 'gpiochip|line\s+(0|2|5|7|9|16|23):' || true
+          echo "== WireGuard =="
+          wg show 2>/dev/null || true
+          echo "== Kernel Log =="
+          dmesg | grep -i -E 'econet|en75|eth|mt7530|dsa|lan[1-4]|mdio|pcie|mt76|mt7615|eeprom|gpio|wireguard' | tail -n 80
+          ETHDIAG_EOF
+
+          chmod 755 files/usr/sbin/ethfix files/usr/sbin/ethdiag files/etc/init.d/ethfix files/etc/init.d/ethfix-late
+          ln -sf ../init.d/ethfix files/etc/rc.d/S19ethfix
+          ln -sf ../init.d/ethfix-late files/etc/rc.d/S99ethfix-late
+          sh -n files/usr/sbin/ethfix
+          sh -n files/usr/sbin/ethdiag
+          sh -n files/usr/share/ethfix/lib.sh
+          sh -n files/usr/share/ethfix/example.sh
+
+      - name: Install AC1000HI GPIO pinmux, network, DBDC Wi-Fi and WireGuard defaults
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p files/etc/init.d files/etc/rc.d files/etc/uci-defaults
+
+          # Ensure SCU GPIO mux bits for GPIO 2,5,7,9,16 (bits 0,3,5,7,14 = 0x40a9) are enabled
+          cat > files/etc/init.d/ac1000hi-gpio-mux <<'MUX_EOF'
+          #!/bin/sh /etc/rc.common
+          START=10
+          boot() {
+              cur=$(devmem 0x1FA20108 32 2>/dev/null) || return 0
+              new=$(( cur | 0x40a9 ))
+              devmem 0x1FA20108 32 "$(printf '0x%08x' "$new")" 2>/dev/null || true
+          }
+          MUX_EOF
+          chmod 755 files/etc/init.d/ac1000hi-gpio-mux
+          ln -sf ../init.d/ac1000hi-gpio-mux files/etc/rc.d/S10ac1000hi-gpio-mux
+          sh -n files/etc/init.d/ac1000hi-gpio-mux
+
+          # Network & Firewall: lan1 = WAN, lan2..lan4 = br-lan (Admin), br-guest = 192.168.50.1/24 (Guest Wi-Fi)
+          cat > files/etc/uci-defaults/99-ac1000hi-network <<'NET_EOF'
+          #!/bin/sh
+          set -e
+
+          # Remove existing br-lan bridge device definitions from generic defaults
+          for sec in $(uci -q show network | sed -n "s/^\(network\.[^.=]*\)\.name='br-lan'$/\1/p"); do
+              [ "$sec" = "network.br_lan" ] || uci -q delete "$sec"
+          done
+
+          uci -q get network.wan >/dev/null 2>&1 || uci set network.wan='interface'
+          uci set network.wan.device='lan1'
+          uci set network.wan.proto='dhcp'
+
+          uci -q get network.wan6 >/dev/null 2>&1 || uci set network.wan6='interface'
+          uci set network.wan6.device='lan1'
+          uci set network.wan6.proto='dhcpv6'
+
+          uci -q get network.br_lan >/dev/null 2>&1 || uci set network.br_lan='device'
+          uci set network.br_lan.name='br-lan'
+          uci set network.br_lan.type='bridge'
+          uci set network.br_lan.bridge_empty='1'
+          uci -q delete network.br_lan.ports || true
+          for dev in lan2 lan3 lan4; do
+              uci add_list network.br_lan.ports="$dev"
+          done
+
+          uci -q get network.lan >/dev/null 2>&1 || uci set network.lan='interface'
+          uci set network.lan.device='br-lan'
+          uci set network.lan.proto='static'
+          uci -q get network.lan.ipaddr >/dev/null 2>&1 || uci set network.lan.ipaddr='192.168.1.1'
+          uci -q get network.lan.netmask >/dev/null 2>&1 || uci set network.lan.netmask='255.255.255.0'
+
+          uci set network.br_guest='device'
+          uci set network.br_guest.name='br-guest'
+          uci set network.br_guest.type='bridge'
+          uci set network.br_guest.bridge_empty='1'
+
+          uci set network.guest='interface'
+          uci set network.guest.device='br-guest'
+          uci set network.guest.proto='static'
+          uci set network.guest.ipaddr='192.168.50.1'
+          uci set network.guest.netmask='255.255.255.0'
+          uci commit network
+
+          # DHCP pool for Guest network
+          uci set dhcp.guest='dhcp'
+          uci set dhcp.guest.interface='guest'
+          uci set dhcp.guest.start='100'
+          uci set dhcp.guest.limit='150'
+          uci set dhcp.guest.leasetime='12h'
+          uci commit dhcp
+
+          # Firewall isolation: guest -> wan only (DHCP, DNS, openNDS 2050 allowed; blocks lan/wg/LuCI/SSH)
+          uci set firewall.guest_zone='zone'
+          uci set firewall.guest_zone.name='guest'
+          uci add_list firewall.guest_zone.network='guest'
+          uci set firewall.guest_zone.input='REJECT'
+          uci set firewall.guest_zone.output='ACCEPT'
+          uci set firewall.guest_zone.forward='REJECT'
+
+          uci set firewall.guest_wan='forwarding'
+          uci set firewall.guest_wan.src='guest'
+          uci set firewall.guest_wan.dest='wan'
+
+          uci set firewall.guest_dhcp='rule'
+          uci set firewall.guest_dhcp.name='Allow-Guest-DHCP'
+          uci set firewall.guest_dhcp.src='guest'
+          uci set firewall.guest_dhcp.dest_port='67-68'
+          uci set firewall.guest_dhcp.proto='udp'
+          uci set firewall.guest_dhcp.target='ACCEPT'
+
+          uci set firewall.guest_dns='rule'
+          uci set firewall.guest_dns.name='Allow-Guest-DNS'
+          uci set firewall.guest_dns.src='guest'
+          uci set firewall.guest_dns.dest_port='53'
+          uci set firewall.guest_dns.proto='tcp udp'
+          uci set firewall.guest_dns.target='ACCEPT'
+
+          uci set firewall.guest_portal='rule'
+          uci set firewall.guest_portal.name='Allow-Guest-Portal'
+          uci set firewall.guest_portal.src='guest'
+          uci set firewall.guest_portal.dest_port='2050'
+          uci set firewall.guest_portal.proto='tcp'
+          uci set firewall.guest_portal.target='ACCEPT'
+
+          uci commit firewall
+          exit 0
+          NET_EOF
+
+          # Dual-band simultaneous Wi-Fi (MT7615D DBDC 2.4G + 5G)
+          cat > files/etc/uci-defaults/99-ac1000hi-wireless <<'WIFI_EOF'
+          #!/bin/sh
+          # Enable both MT7615D bands simultaneously (2.4 GHz + 5 GHz DBDC) with Guest + Admin SSIDs.
+          [ -f /etc/config/wireless ] || wifi config >/dev/null 2>&1 || true
+          [ -f /etc/config/wireless ] || exit 0
+
+          # Clear initial generic wifinet sections so we create clean dual-band Guest + Admin SSIDs
+          for sec in $(uci -q show wireless | sed -n "s/^\(wireless\.[^.=]*\)=wifi-iface$/\1/p"); do
+              uci -q delete "$sec"
+          done
+
+          for radio in radio0 radio1; do
+              uci -q get "wireless.$radio" >/dev/null 2>&1 || continue
+              band="$(uci -q get "wireless.$radio.band" || echo '')"
+              uci set "wireless.$radio.disabled=0"
+              uci set "wireless.$radio.country=VN"
+
+              if [ "$band" = "5g" ]; then
+                  uci set "wireless.$radio.htmode=VHT80"
+                  uci set "wireless.$radio.channel=36"
+                  suffix="5G"
+              else
+                  uci set "wireless.$radio.htmode=HT20"
+                  uci set "wireless.$radio.channel=auto"
+                  suffix="2.4G"
+              fi
+
+              uci set "wireless.guest_${radio}=wifi-iface"
+              uci set "wireless.guest_${radio}.device=${radio}"
+              uci set "wireless.guest_${radio}.network=guest"
+              uci set "wireless.guest_${radio}.mode=ap"
+              uci set "wireless.guest_${radio}.ssid=AC1000HI-Guest-${suffix}"
+              uci set "wireless.guest_${radio}.encryption=psk2"
+              uci set "wireless.guest_${radio}.key=12345678"
+
+              uci set "wireless.admin_${radio}=wifi-iface"
+              uci set "wireless.admin_${radio}.device=${radio}"
+              uci set "wireless.admin_${radio}.network=lan"
+              uci set "wireless.admin_${radio}.mode=ap"
+              uci set "wireless.admin_${radio}.ssid=AC1000HI-Admin-${suffix}"
+              uci set "wireless.admin_${radio}.encryption=psk2"
+              uci set "wireless.admin_${radio}.key=Admin@1000HI"
+          done
+
+          uci commit wireless
+          exit 0
+          WIFI_EOF
+
+          # WireGuard Client template (disabled until user fills private_key + endpoint in LuCI)
+          cat > files/etc/uci-defaults/99-ac1000hi-wireguard <<'WG_EOF'
+          #!/bin/sh
+          set -e
+          uci set network.wg0='interface'
+          uci set network.wg0.proto='wireguard'
+          uci set network.wg0.disabled='1'
+          uci -q delete network.wg0.addresses || true
+          uci add_list network.wg0.addresses='10.66.66.2/32'
+
+          uci set network.wg_vps='wireguard_wg0'
+          uci set network.wg_vps.description='Remote Management VPS'
+          uci set network.wg_vps.persistent_keepalive='25'
+          uci set network.wg_vps.route_allowed_ips='0'
+          uci -q delete network.wg_vps.allowed_ips || true
+          uci add_list network.wg_vps.allowed_ips='10.66.66.0/24'
+          uci commit network
+
+          # Remote admin zone: allows LuCI/SSH over wg0 and forwarding wg -> lan; guest stays isolated.
+          uci set firewall.wg_zone='zone'
+          uci set firewall.wg_zone.name='wg'
+          uci add_list firewall.wg_zone.network='wg0'
+          uci set firewall.wg_zone.input='ACCEPT'
+          uci set firewall.wg_zone.output='ACCEPT'
+          uci set firewall.wg_zone.forward='REJECT'
+
+          uci set firewall.wg_lan='forwarding'
+          uci set firewall.wg_lan.src='wg'
+          uci set firewall.wg_lan.dest='lan'
+          uci commit firewall
+          exit 0
+          WG_EOF
+
+          chmod 755 files/etc/uci-defaults/99-ac1000hi-network \
+                    files/etc/uci-defaults/99-ac1000hi-wireless \
+                    files/etc/uci-defaults/99-ac1000hi-wireguard
+          sh -n files/etc/uci-defaults/99-ac1000hi-network
+          sh -n files/etc/uci-defaults/99-ac1000hi-wireless
+          sh -n files/etc/uci-defaults/99-ac1000hi-wireguard
+
+      - name: Fix EN751221 kernel config
+        shell: bash
+        run: |
+          set -eux
+          CONFIG="target/linux/econet/en751221/config-6.18"
+          for line in \
+            '# CONFIG_MEDIATEK_GE_SOC_PHY is not set' \
+            '# CONFIG_NET_DSA_MT7530 is not set' \
+            'CONFIG_NET_DSA=y' \
+            'CONFIG_NET_DSA_TAG_MTK=y' \
+            'CONFIG_PCS_MTK_LYNXI=y' \
+            'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' \
+            'CONFIG_MTD_SPLIT_TCLINUX_FW=y' \
+            'CONFIG_DEVMEM=y' \
+            '# CONFIG_STRICT_DEVMEM is not set' \
+            '# CONFIG_IO_STRICT_DEVMEM is not set'; do
+            grep -qxF "$line" "$CONFIG" || printf '%s\n' "$line" >> "$CONFIG"
+          done
+          grep -qxF 'CONFIG_NET_DSA=y' "$CONFIG"
+          grep -qxF 'CONFIG_NET_DSA_TAG_MTK=y' "$CONFIG"
+          grep -qxF '# CONFIG_NET_DSA_MT7530 is not set' "$CONFIG"
+          grep -qxF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$CONFIG"
+          grep -qxF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$CONFIG"
+
+      - name: Add EN751221 zboot placement patch
+        shell: bash
+        run: |
+          set -eux
+          PATCH_DIR="target/linux/econet/patches-6.18"
+          PATCH_FILE="$PATCH_DIR/999-en751221-zboot-kernel-load-address.patch"
+          mkdir -p "$PATCH_DIR"
+          cat > "$PATCH_FILE" <<'PATCH'
+          --- a/arch/mips/econet/Platform
+          +++ b/arch/mips/econet/Platform
+          @@ -1,5 +1,5 @@
+           # To address a 7.2MB kernel size limit in the EcoNet SDK bootloader,
+           # we put the load address well above where the bootloader loads and then use
+           # zboot. So please set CONFIG_ZBOOT_LOAD_ADDRESS to the address where your
+           # bootloader actually places the kernel.
+          -load-$(CONFIG_ECONET)	+= 0xffffffff81000000
+          +load-$(CONFIG_ECONET)	+= 0xffffffff85000000
+          PATCH
+          grep -Fq -- '0xffffffff81000000' "$PATCH_FILE"
+          grep -Fq '0xffffffff85000000' "$PATCH_FILE"
+
+      - name: Apply AC1000HI tclinux parser
+        shell: bash
+        run: |
+          set -eux
+          mkdir -p target/linux/generic/files/drivers/mtd/mtdsplit
+
+          cat > target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_tclinux.c <<'EOF'
+          /* SPDX-License-Identifier: GPL-2.0-only */
+          #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+          
+          #include <linux/module.h>
+          #include <linux/slab.h>
+          #include <linux/mtd/mtd.h>
+          #include <linux/mtd/partitions.h>
+          #include <linux/byteorder/generic.h>
+          #include <linux/of.h>
+          
+          #include "mtdsplit.h"
+          
+          #define TCLINUX_HDRLEN 0x100
+          
+          struct tclinux_header {
+              u8 magic[4];
+              __be32 hdrlen;
+              __be32 total_len;
+              __be32 crc32;
+              u8 version[32];
+              u8 customer_version[32];
+              __be32 kernel_len;
+              __be32 rootfs_len;
+              __be32 romfile_len;
+              u8 model[32];
+              __be32 loadaddr;
+              u8 reserved[128];
+          } __packed;
+          
+          static int read_header(struct mtd_info *mtd, size_t offset,
+                                 struct tclinux_header *hdr)
+          {
+              size_t retlen;
+              int ret = mtd_read(mtd, offset, sizeof(*hdr), &retlen,
+                                 (u_char *)hdr);
+              if (ret)
+                  return ret;
+              if (retlen != sizeof(*hdr))
+                  return -EIO;
+              return 0;
+          }
+          
+          static int mtdsplit_parse_tclinux(struct mtd_info *master,
+                                            const struct mtd_partition **pparts,
+                                            struct mtd_part_parser_data *data)
+          {
+              const struct device_node *np = mtd_get_of_node(master);
+              struct tclinux_header hdr;
+              struct mtd_partition *parts;
+              size_t offset;
+              u32 hdrlen = 0, total_len = 0, kernel_len = 0, rootfs_len = 0;
+              u64 rootfs_offset = 0, end = 0, rootfs_size = 0;
+              int ret;
+          
+              if (!np || !of_device_is_compatible(np, "openwrt,tclinux"))
+                  return -ENOENT;
+          
+              for (offset = 0; offset + sizeof(hdr) <= master->size;
+                   offset += master->erasesize) {
+                  ret = read_header(master, offset, &hdr);
+                  if (ret)
+                      continue;
+                  if (memcmp(hdr.magic, "2RDH", 4))
+                      continue;
+          
+                  hdrlen = be32_to_cpu(hdr.hdrlen);
+                  total_len = be32_to_cpu(hdr.total_len);
+                  kernel_len = be32_to_cpu(hdr.kernel_len);
+                  rootfs_len = be32_to_cpu(hdr.rootfs_len);
+          
+                  if (hdrlen != TCLINUX_HDRLEN || !kernel_len || !rootfs_len)
+                      continue;
+          
+                  rootfs_offset = (u64)offset + hdrlen + kernel_len;
+                  end = rootfs_offset + rootfs_len;
+          
+                  if (rootfs_offset >= master->size || end > master->size)
+                      continue;
+                  if (total_len && (u64)offset + total_len > master->size)
+                      continue;
+                  break;
+              }
+          
+              if (offset >= master->size)
+                  return -ENOENT;
+          
+              rootfs_size = min_t(u64, roundup(rootfs_len, master->erasesize),
+                                  master->size - rootfs_offset);
+
+              parts = kcalloc(2, sizeof(*parts), GFP_KERNEL);
+              if (!parts)
+                  return -ENOMEM;
+          
+              parts[0].name = KERNEL_PART_NAME;
+              parts[0].offset = offset + hdrlen;
+              parts[0].size = kernel_len;
+          
+              parts[1].name = ROOTFS_PART_NAME;
+              parts[1].offset = rootfs_offset;
+              parts[1].size = rootfs_size;
+          
+              *pparts = parts;
+              return 2;
+          }
+          
+          static const struct of_device_id tclinux_of_match[] = {
+              { .compatible = "openwrt,tclinux" },
+              {},
+          };
+          MODULE_DEVICE_TABLE(of, tclinux_of_match);
+          
+          static struct mtd_part_parser tclinux_parser = {
+              .owner = THIS_MODULE,
+              .name = "tclinux-fw",
+              .of_match_table = tclinux_of_match,
+              .parse_fn = mtdsplit_parse_tclinux,
+              .type = MTD_PARSER_TYPE_FIRMWARE,
+          };
+          
+          module_mtd_part_parser(tclinux_parser);
+          MODULE_LICENSE("GPL");
+          EOF
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          k = Path("target/linux/generic/files/drivers/mtd/mtdsplit/Kconfig")
+          s = k.read_text()
+          if "config MTD_SPLIT_TCLINUX_FW" not in s:
+              marker = "config MTD_SPLIT_TRX_FW\n"
+              insert = """config MTD_SPLIT_TCLINUX_FW
+          \tbool "EcoNet tclinux (2RDH) firmware parser"
+          \tdepends on MTD_SPLIT_SUPPORT
+          \tselect MTD_SPLIT
+
+          """
+              if marker not in s:
+                  raise SystemExit("mtdsplit Kconfig marker not found")
+              k.write_text(s.replace(marker, insert + marker, 1))
+
+          m = Path("target/linux/generic/files/drivers/mtd/mtdsplit/Makefile")
+          s = m.read_text()
+          line = "obj-$(CONFIG_MTD_SPLIT_TCLINUX_FW) += mtdsplit_tclinux.o\n"
+          if line not in s:
+              marker = "obj-$(CONFIG_MTD_SPLIT_TRX_FW) += mtdsplit_trx.o\n"
+              if marker not in s:
+                  raise SystemExit("mtdsplit Makefile marker not found")
+              m.write_text(s.replace(marker, marker + line, 1))
+          PY
+
+          test -s target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_tclinux.c
+          grep -q 'config MTD_SPLIT_TCLINUX_FW' target/linux/generic/files/drivers/mtd/mtdsplit/Kconfig
+          grep -qxF 'obj-$(CONFIG_MTD_SPLIT_TCLINUX_FW) += mtdsplit_tclinux.o' target/linux/generic/files/drivers/mtd/mtdsplit/Makefile
+
+      - name: Configure AC1000HI tclinux image
+        shell: bash
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("target/linux/econet/image/en751221.mk")
+          s = p.read_text()
+
+          new = """define Device/en751221_generic
+            DEVICE_VENDOR := FPT
+            DEVICE_MODEL := AC1000HI
+            DEVICE_TITLE := AC1000HI OpenWrt
+            DEVICE_DESCRIPTION := OpenWrt NAND/TRX image for EcoNet EN751221 AC1000HI
+            DEVICE_DTS := en751221_generic
+            KERNEL_INITRAMFS := kernel-bin | append-dtb
+            IMAGES := tclinux.trx
+            IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx
+          endef
+          TARGET_DEVICES += en751221_generic
+          """
+
+          pattern = r"define Device/en751221_generic\n.*?^TARGET_DEVICES \+= en751221_generic\n"
+          s2, count = re.subn(pattern, new, s, count=1, flags=re.S | re.M)
+          if count != 1:
+              raise SystemExit("Could not locate Device/en751221_generic block")
+          p.write_text(s2)
+          PY
+          grep -q 'IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx' target/linux/econet/image/en751221.mk
+
+      - name: Install OpenWrt AccessGate packages and openNDS config
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p package/custom files/etc/config
+          rm -rf package/custom/accessgate package/custom/luci-app-accessgate
+          cp -a ci/packages/accessgate package/custom/accessgate
+          cp -a ci/packages/luci-app-accessgate package/custom/luci-app-accessgate
+
+          cat > files/etc/config/opennds <<'EOF'
+          config opennds 'setup'
+              option enabled '1'
+              option gatewayinterface 'br-guest'
+              option gatewayport '2050'
+              option login_option_enabled '3'
+              option themespec_path '/usr/lib/accessgate/fas_portal.sh'
+              option binauth '/usr/lib/accessgate/binauth.sh'
+              option fwhook_enabled '1'
+              option allow_preemptive_authentication '0'
+              option debuglevel '1'
+          EOF
+
+          test -s package/custom/accessgate/Makefile
+          test -s package/custom/luci-app-accessgate/Makefile
+          sh -n package/custom/accessgate/files/usr/lib/accessgate/fas_portal.sh
+          sh -n package/custom/accessgate/files/usr/lib/accessgate/binauth.sh
+          sh -n package/custom/accessgate/files/usr/lib/accessgate/tc_apply.sh
+          grep -q "option gatewayinterface 'br-guest'" files/etc/config/opennds
+          grep -q "option binauth '/usr/lib/accessgate/binauth.sh'" files/etc/config/opennds
+
+      - name: Validate AC1000HI DSA, Wi-Fi EEPROM, GPIO, WireGuard and AccessGate topology
+        shell: bash
+        run: |
+          set -euxo pipefail
+          DTSI="target/linux/econet/dts/en751221.dtsi"
+          DTS="target/linux/econet/dts/en751221_generic.dts"
+
+          grep -q 'compatible = "econet,en751221-switch";' "$DTSI"
+          grep -q 'compatible = "econet,en751221-gswitch";' "$DTSI"
+          ! grep -q 'mediatek,mcm' "$DTSI"
+          ! sed -n '/ethernet@1fb50000/,/switch@1fb58000/p' "$DTSI" | grep -q 'EN751221_GSW_RST'
+          grep -q 'label = "lan1";' "$DTSI"
+          grep -q 'label = "lan4";' "$DTSI"
+
+          grep -q 'CONFIG_NET_DSA_MT7530_EXT=y' package/kernel/econet-eth/Makefile
+          grep -q 'macaddr_bootloader_ff48' "$DTS"
+          grep -q 'eeprom_fpt0' "$DTS"
+          grep -q 'bosa-tx-disable' "$DTS"
+          test -s files/usr/share/ac1000hi/mt7615_eeprom.bin
+          test -x files/etc/uci-defaults/99-ac1000hi-network
+          test -x files/etc/uci-defaults/99-ac1000hi-wireless
+          test -x files/etc/uci-defaults/99-ac1000hi-wireguard
+          test -s package/custom/accessgate/Makefile
+          test -s package/custom/luci-app-accessgate/Makefile
+          grep -q 'br-guest' files/etc/config/opennds
+          echo "Full AC1000HI + AccessGate topology validation: OK"
+
+      - name: Configure EN751221 FULL image
+        shell: bash
+        run: |
+          set -eux
+          cat > .config <<'EOF'
+          CONFIG_TARGET_econet=y
+          CONFIG_TARGET_econet_en751221=y
+          CONFIG_TARGET_econet_en751221_DEVICE_en751221_generic=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_KERNEL_MEDIATEK_GE_SOC_PHY=n
+          CONFIG_KERNEL_NET_DSA_MT7530=n
+          CONFIG_USE_APK=y
+          CONFIG_PACKAGE_apk-mbedtls=y
+          CONFIG_BUSYBOX_CUSTOM=y
+          CONFIG_BUSYBOX_CONFIG_DEVMEM=y
+
+          CONFIG_PACKAGE_base-files=y
+          CONFIG_PACKAGE_netifd=y
+          CONFIG_PACKAGE_ethtool-full=y
+          CONFIG_PACKAGE_pciutils=y
+          CONFIG_PACKAGE_mdio-tools=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_ip-bridge=y
+
+          CONFIG_PACKAGE_dnsmasq-full=y
+          CONFIG_PACKAGE_firewall4=y
+          CONFIG_PACKAGE_nftables-json=y
+          CONFIG_PACKAGE_odhcpd=y
+          CONFIG_PACKAGE_odhcp6c=y
+
+          CONFIG_PACKAGE_ppp=y
+          CONFIG_PACKAGE_ppp-mod-pppoe=y
+          CONFIG_PACKAGE_kmod-pppoe=y
+
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+
+          CONFIG_PACKAGE_kmod-mt76-core=y
+          CONFIG_PACKAGE_kmod-mt7615-common=y
+          CONFIG_PACKAGE_kmod-mt7615e=y
+          CONFIG_PACKAGE_kmod-mt7615-firmware=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_PACKAGE_hostapd-utils=y
+
+          CONFIG_PACKAGE_kmod-usb-core=y
+          CONFIG_PACKAGE_kmod-usb2=y
+          CONFIG_PACKAGE_kmod-usb3=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          CONFIG_PACKAGE_kmod-scsi-core=y
+          CONFIG_PACKAGE_usbutils=y
+
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+
+          CONFIG_PACKAGE_gpiod-tools=y
+          CONFIG_PACKAGE_kmod-gpio-button-hotplug=y
+          CONFIG_PACKAGE_kmod-leds-gpio=y
+
+          CONFIG_PACKAGE_kmod-nf-conntrack=y
+          CONFIG_PACKAGE_kmod-nf-nat=y
+          CONFIG_PACKAGE_kmod-nf-nat6=y
+          CONFIG_PACKAGE_kmod-nf-reject=y
+          CONFIG_PACKAGE_kmod-nf-reject6=y
+          CONFIG_PACKAGE_kmod-tun=y
+
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl-openssl=y
+          CONFIG_PACKAGE_luci-i18n-base-vi=y
+          CONFIG_PACKAGE_luci-base=y
+          CONFIG_PACKAGE_luci-light=y
+          CONFIG_PACKAGE_luci-mod-network=y
+          CONFIG_PACKAGE_luci-mod-status=y
+          CONFIG_PACKAGE_luci-mod-system=y
+          CONFIG_PACKAGE_luci-theme-bootstrap=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-app-package-manager=y
+          CONFIG_PACKAGE_luci-app-uhttpd=y
+          CONFIG_PACKAGE_luci-app-attendedsysupgrade=y
+          CONFIG_PACKAGE_luci-proto-ipv6=y
+          CONFIG_PACKAGE_luci-proto-ppp=y
+          CONFIG_PACKAGE_luci-app-sqm=y
+          CONFIG_PACKAGE_sqm-scripts=y
+          CONFIG_PACKAGE_tc-full=y
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-sched-cake=y
+          CONFIG_PACKAGE_luci-app-nlbwmon=y
+          CONFIG_PACKAGE_nlbwmon=y
+          CONFIG_PACKAGE_luci-app-statistics=y
+          CONFIG_PACKAGE_collectd=y
+          CONFIG_PACKAGE_luci-app-adblock=y
+          CONFIG_PACKAGE_adblock=y
+          CONFIG_PACKAGE_luci-app-ksmbd=y
+          CONFIG_PACKAGE_ksmbd-server=y
+
+          CONFIG_PACKAGE_luci-i18n-firewall-vi=y
+          CONFIG_PACKAGE_luci-i18n-package-manager-vi=y
+          CONFIG_PACKAGE_luci-i18n-uhttpd-vi=y
+          CONFIG_PACKAGE_luci-i18n-attendedsysupgrade-vi=y
+          CONFIG_PACKAGE_luci-i18n-sqm-vi=y
+          CONFIG_PACKAGE_luci-i18n-nlbwmon-vi=y
+          CONFIG_PACKAGE_luci-i18n-statistics-vi=y
+          CONFIG_PACKAGE_luci-i18n-adblock-vi=y
+          CONFIG_PACKAGE_luci-i18n-ksmbd-vi=y
+
+          CONFIG_PACKAGE_rpcd=y
+          CONFIG_PACKAGE_rpcd-mod-file=y
+          CONFIG_PACKAGE_rpcd-mod-iwinfo=y
+          CONFIG_PACKAGE_rpcd-mod-luci=y
+          CONFIG_PACKAGE_rpcd-mod-ucode=y
+
+          CONFIG_PACKAGE_uhttpd=y
+          CONFIG_PACKAGE_uhttpd-mod-ubus=y
+          CONFIG_PACKAGE_uhttpd-mod-ucode=y
+
+          CONFIG_PACKAGE_mtd=y
+          CONFIG_PACKAGE_nand-utils=y
+          CONFIG_PACKAGE_ubi-utils=y
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_fdisk=y
+          CONFIG_PACKAGE_mount-utils=y
+          CONFIG_PACKAGE_libsqlite3=y
+          CONFIG_PACKAGE_sqlite3-cli=y
+
+          CONFIG_PACKAGE_dropbear=y
+          CONFIG_PACKAGE_zoneinfo-asia=y
+          CONFIG_PACKAGE_tcpdump=y
+          CONFIG_PACKAGE_strace=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_wget-ssl=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_btop=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_lsof=y
+          CONFIG_PACKAGE_socat=y
+          CONFIG_PACKAGE_procps-ng=y
+          CONFIG_PACKAGE_tree=y
+          CONFIG_PACKAGE_logrotate=y
+          CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_minicom=y
+          CONFIG_PACKAGE_gdbserver=y
+
+          CONFIG_PACKAGE_opennds=y
+          CONFIG_PACKAGE_jsonfilter=y
+          CONFIG_PACKAGE_kmod-ifb=y
+          CONFIG_PACKAGE_accessgate=y
+          CONFIG_PACKAGE_luci-app-accessgate=y
+          CONFIG_PACKAGE_kmod-dsa=y
+          CONFIG_PACKAGE_kmod-econet-eth=y
+          EOF
+
+          make defconfig
+
+          if grep -Eq '^CONFIG_PACKAGE_(kmod-ipt-core|kmod-nf-ipt|kmod-iptables)=[ym]' .config; then
+            echo 'ERROR: legacy iptables kmods selected; they clash on kernel 6.18'
+            exit 1
+          fi
+          grep -qxF 'CONFIG_PACKAGE_kmod-dsa=y' .config
+          grep -qxF 'CONFIG_PACKAGE_kmod-econet-eth=y' .config
+          grep -qxF 'CONFIG_PACKAGE_kmod-mt7615e=y' .config
+          grep -qxF 'CONFIG_PACKAGE_kmod-wireguard=y' .config
+          grep -qxF 'CONFIG_PACKAGE_opennds=y' .config
+          grep -qxF 'CONFIG_PACKAGE_accessgate=y' .config
+          grep -qxF 'CONFIG_PACKAGE_luci-app-accessgate=y' .config
+          grep -qxF 'CONFIG_USE_APK=y' .config
+          grep -qxF 'CONFIG_TARGET_econet_en751221_DEVICE_en751221_generic=y' .config
+
+      - name: Calculate build cache key
+        shell: bash
+        run: |
+          set -eux
+          BUILD_HASH="$(
+            {
+              sha256sum .config
+              sha256sum feeds.conf.default
+              sha256sum package/kernel/econet-eth/Makefile
+              sha256sum target/linux/econet/dts/en751221.dtsi
+              sha256sum target/linux/econet/dts/en751221_generic.dts
+              sha256sum target/linux/econet/en751221/config-6.18
+              sha256sum target/linux/econet/patches-6.18/999-en751221-zboot-kernel-load-address.patch
+              sha256sum target/linux/econet/image/en751221.mk
+              sha256sum target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_tclinux.c
+              sha256sum target/linux/generic/files/drivers/mtd/mtdsplit/Kconfig
+              sha256sum target/linux/generic/files/drivers/mtd/mtdsplit/Makefile
+              sha256sum files/usr/share/ac1000hi/mt7615_eeprom.bin
+              sha256sum files/etc/config/opennds
+              sha256sum files/etc/init.d/ac1000hi-gpio-mux
+              sha256sum files/etc/uci-defaults/99-ac1000hi-network
+              sha256sum files/etc/uci-defaults/99-ac1000hi-wireless
+              sha256sum files/etc/uci-defaults/99-ac1000hi-wireguard
+              sha256sum files/usr/sbin/ethdiag files/usr/sbin/flash-wifi-eeprom
+              sha256sum files/usr/sbin/ethfix files/usr/share/ethfix/lib.sh files/etc/init.d/ethfix files/etc/init.d/ethfix-late
+              find ci/packages/accessgate ci/packages/luci-app-accessgate -type f | sort | xargs sha256sum
+              cat ci/kernel-patches/*.patch ci/dts.d/*.dtsi ci/patches/*.patch 2>/dev/null | sha256sum || true
+              printf '%s\n' 'AC1000HI_RELEASE_STACK=phase2-full-dsa-dbdc-wg-accessgate'
+            } | sha256sum | cut -d' ' -f1
+          )"
+          BUILD_CACHE_KEY="${{ runner.os }}-openwrt-en751221-ac1000hi-p2-${OPENWRT_REV}-${FEEDS_REV_HASH}-${BUILD_HASH}"
+          echo "BUILD_HASH=$BUILD_HASH" >> "$GITHUB_ENV"
+          echo "BUILD_CACHE_KEY=$BUILD_CACHE_KEY" >> "$GITHUB_ENV"
+          echo "$BUILD_CACHE_KEY"
+
+      - name: Restore OpenWrt build tree
+        id: restore-build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build_dir
+            staging_dir
+          key: ${{ env.BUILD_CACHE_KEY }}
+          restore-keys: |
+            ${{ runner.os }}-openwrt-en751221-ac1000hi-p2-${{ env.OPENWRT_REV }}-${{ env.FEEDS_REV_HASH }}-
+
+      - name: Prepare and verify EN751221 zboot placement
+        shell: bash
+        run: |
+          set -eux
+
+          make -j$(($(nproc)+1)) tools/install toolchain/install
+
+          if [ -n "${{ steps.restore-build-cache.outputs.cache-matched-key }}" ] && [ "${{ steps.restore-build-cache.outputs.cache-hit }}" != "true" ]; then
+            make target/linux/clean
+          fi
+
+          make target/linux/prepare V=s
+
+          CONFIG_6_18="target/linux/econet/en751221/config-6.18"
+          cp "$CONFIG_6_18" /tmp/config-6.18.bak
+          yes "" | make kernel_oldconfig V=s || true
+          cp /tmp/config-6.18.bak "$CONFIG_6_18"
+          grep -qxF 'CONFIG_NET_DSA=y' "$CONFIG_6_18"
+          grep -qxF 'CONFIG_NET_DSA_TAG_MTK=y' "$CONFIG_6_18"
+          grep -qxF '# CONFIG_NET_DSA_MT7530 is not set' "$CONFIG_6_18"
+          grep -qxF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$CONFIG_6_18"
+          grep -qxF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$CONFIG_6_18"
+
+          KERNEL_CONFIG="$(find build_dir/target-*/linux-econet_en751221/linux-*/ -maxdepth 1 -name .config -type f -print | head -n 1)"
+          test -n "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$KERNEL_CONFIG"
+
+          PLATFORM_FILE="$(find build_dir -type f -path '*/arch/mips/econet/Platform' -print | head -n 1)"
+          test -n "$PLATFORM_FILE"
+          grep -Fq '0xffffffff85000000' "$PLATFORM_FILE"
+
+      - name: Pre-build final validation
+        shell: bash
+        run: |
+          set -euxo pipefail
+          DTS="target/linux/econet/dts/en751221_generic.dts"
+          DTSI="target/linux/econet/dts/en751221.dtsi"
+          CONFIG="target/linux/econet/en751221/config-6.18"
+          IMAGE_MK="target/linux/econet/image/en751221.mk"
+
+          test -f "$DTS" && test -f "$DTSI" && test -f "$CONFIG" && test -f "$IMAGE_MK"
+          grep -qF 'reg = <0x00000000 0x10000000>;' "$DTS"
+          grep -qF 'econet,bmt;' "$DTS"
+          grep -qF 'compatible = "econet,en751221-gswitch";' "$DTSI"
+          grep -qF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$CONFIG"
+          grep -qF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$CONFIG"
+          grep -q 'IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx' "$IMAGE_MK"
+          echo "ALL EN751221 PRE-BUILD VALIDATIONS PASSED"
+
+      - name: Build OpenWrt
+        id: build
+        shell: bash
+        run: |
+          set -eux
+          make -j$(($(nproc)+1)) V=s
+
+      - name: Save OpenWrt build tree
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build_dir
+            staging_dir
+          key: ${{ env.BUILD_CACHE_KEY }}
+
+      - name: Verify initramfs kernel image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMG="bin/targets/econet/en751221/openwrt-econet-en751221-en751221_generic-initramfs-kernel.bin"
+          ls -l bin/targets/econet/en751221/ | grep en751221_generic || true
+          test -f "$IMG"
+          test "$(stat -c '%s' "$IMG")" -gt 0
+          sha256sum "$IMG" | tee "$IMG.sha256"
+
+      - name: Verify NAND tclinux.trx image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          OUT='bin/targets/econet/en751221'
+          TRX="$(find "$OUT" -maxdepth 1 -type f -name '*en751221_generic*-tclinux.trx' -print -quit)"
+          test -n "$TRX" && test -f "$TRX"
+          SIZE="$(stat -c '%s' "$TRX")"
+          test "$SIZE" -gt 256 && test "$SIZE" -le 31457280
+
+          python3 - "$TRX" <<'PY'
+          import struct, sys
+          from pathlib import Path
+          b = Path(sys.argv[1]).read_bytes()
+          if b[:4] != b'2RDH':
+              raise SystemExit(f'bad tclinux magic: {b[:4]!r}')
+          _magic, hdrlen, total_len, crc, _ver, _cust, kernel_len, rootfs_len, romfile_len = struct.unpack('>4sIII32s32sIII', b[:92])
+          if hdrlen != 256 or total_len != len(b):
+              raise SystemExit('invalid tclinux header sizes')
+          print(f'header: total={total_len} kernel={kernel_len} rootfs={rootfs_len} romfile={romfile_len}')
+          PY
+
+          sha256sum "$TRX" | tee "$TRX.sha256"
+
+      - name: Save build metadata
+        shell: bash
+        run: |
+          set -eux
+          OUT="bin/targets/econet/en751221"
+          mkdir -p "$OUT/build-info"
+
+          cp .config "$OUT/build-info/config"
+          cp target/linux/econet/dts/en751221.dtsi "$OUT/build-info/en751221.dtsi"
+          cp target/linux/econet/dts/en751221_generic.dts "$OUT/build-info/en751221_generic.dts"
+          cp target/linux/econet/en751221/config-6.18 "$OUT/build-info/en751221-kernel-config"
+          cp target/linux/econet/image/en751221.mk "$OUT/build-info/en751221-image.mk"
+          cp package/kernel/econet-eth/Makefile "$OUT/build-info/econet-eth-Makefile"
+          cp target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_tclinux.c "$OUT/build-info/mtdsplit_tclinux.c"
+
+          git rev-parse HEAD > "$OUT/build-info/openwrt-revision.txt"
+          printf '%s\n' "$FEEDS_REV_HASH" > "$OUT/build-info/feeds-revision-hash.txt"
+          printf '%s\n' "$BUILD_CACHE_KEY" > "$OUT/build-info/build-cache-key.txt"
+          date -u > "$OUT/build-info/build-time-utc.txt"
+
+      - name: Upload Build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-en751221-generic-initramfs
+          path: |
+            bin/targets/econet/en751221/*en751221_generic*
+            bin/targets/econet/en751221/build-info/
+          if-no-files-found: error
+          retention-days: 7

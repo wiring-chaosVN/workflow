@@ -1,0 +1,77 @@
+{
+	"admin/network/accessgate": {
+		"title": "AccessGate",
+		"order": 95,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-accessgate" ],
+			"ubus": { "accessgate": [ "status" ] }
+		}
+	},
+	"admin/network/accessgate/overview": {
+		"title": "Overview",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "accessgate/overview"
+		}
+	},
+	"admin/network/accessgate/clients": {
+		"title": "Clients",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "accessgate/clients"
+		}
+	},
+	"admin/network/accessgate/tokens": {
+		"title": "Tokens",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "accessgate/tokens"
+		}
+	},
+	"admin/network/accessgate/sessions": {
+		"title": "Sessions",
+		"order": 4,
+		"action": {
+			"type": "view",
+			"path": "accessgate/sessions"
+		}
+	},
+	"admin/network/accessgate/traffic": {
+		"title": "Traffic Control",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "accessgate/traffic"
+		}
+	},
+	"admin/network/accessgate/time": {
+		"title": "Time Synchronization",
+		"order": 6,
+		"action": {
+			"type": "view",
+			"path": "accessgate/time"
+		}
+	},
+	"admin/network/accessgate/audit": {
+		"title": "Audit Log",
+		"order": 7,
+		"action": {
+			"type": "view",
+			"path": "accessgate/audit"
+		}
+	},
+	"admin/network/accessgate/settings": {
+		"title": "Settings",
+		"order": 8,
+		"action": {
+			"type": "view",
+			"path": "accessgate/settings"
+		}
+	}
+}

@@ -1,0 +1,34 @@
+{
+	"luci-app-accessgate": {
+		"description": "Grant UCI and ubus access for AccessGate Network Access Control",
+		"read": {
+			"uci": [ "accessgate", "opennds" ],
+			"ubus": {
+				"accessgate": [
+					"status",
+					"token_list",
+					"session_list",
+					"client_list",
+					"audit_list",
+					"time_status"
+				]
+			}
+		},
+		"write": {
+			"uci": [ "accessgate" ],
+			"ubus": {
+				"accessgate": [
+					"token_create",
+					"token_rename",
+					"token_extend",
+					"token_revoke",
+					"token_disable",
+					"token_regenerate",
+					"session_kick",
+					"policy_reload",
+					"time_synced"
+				]
+			}
+		}
+	}
+}
