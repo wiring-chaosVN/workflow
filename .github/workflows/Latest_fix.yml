@@ -204,7 +204,7 @@ jobs:
               '\t\treg = <0x1fb58000 0x8000>;\n'
               '\t\tresets = <&scuclk EN751221_GSW_RST>;\n'
               '\t\tstatus = "okay";\n'
-              '\t\tdsa,member = <0 0>;\n\n'
+              '\t\tdsa,member = <0 1>;\n\n'
               '\t\tports {\n'
               '\t\t\t#address-cells = <1>;\n'
               '\t\t\t#size-cells = <0>;\n\n'
@@ -234,7 +234,7 @@ jobs:
               '\t\t\tswitch0: switch@1f {\n'
               '\t\t\t\tcompatible = "econet,en751221-gswitch";\n'
               '\t\t\t\treg = <0x1f>;\n'
-              '\t\t\t\tdsa,member = <0 1>;\n\n'
+              '\t\t\t\tdsa,member = <0 0>;\n\n'
               '\t\t\t\t#address-cells = <1>;\n'
               '\t\t\t\t#size-cells = <0>;\n\n'
               '\t\t\t\tports {\n'
@@ -321,8 +321,8 @@ jobs:
           grep -q 'compatible = "econet,en751221-switch";' "$DTS"
           grep -q 'compatible = "econet,en751221-gswitch";' "$DTS"
           ! grep -q 'mediatek,mcm' "$DTS"
-          grep -q 'dsa,member = <0 0>;' "$DTS"
-          grep -q 'dsa,member = <0 1>;' "$DTS"
+          sed -n '/switch@1fb58000/,/switch@1f/p' "$DTS" | grep -q 'dsa,member = <0 1>;'
+          sed -n '/switch@1f/,/^\t};/p' "$DTS" | grep -q 'dsa,member = <0 0>;'
           grep -q 'link = <&mcm_port6>;' "$DTS"
           grep -q 'link = <&ondie_port5>;' "$DTS"
           grep -q 'label = "lan1";' "$DTS"
@@ -478,7 +478,7 @@ jobs:
                       read-only;
                   };
 
-                  /* fpt_0 stores the 1024B live eFuse-merged MT7615D Wi-Fi EEPROM at offset 0. */
+                  /* fpt_0 stores the 19880B (0x4da8 = MT7615_EEPROM_FULL_SIZE) MT7615D Wi-Fi EEPROM at offset 0. */
                   fpt0: partition@3c80000 {
                       label = "fpt_0";
                       reg = <0x03c80000 0x00500000>;
@@ -489,7 +489,7 @@ jobs:
                           #size-cells = <1>;
 
                           eeprom_fpt0: eeprom@0 {
-                              reg = <0x00000000 0x00000400>;
+                              reg = <0x00000000 0x00004da8>;
                           };
                       };
                   };
@@ -508,7 +508,7 @@ jobs:
                    * = 0x02ec0000
                    */
                   partition@4680000 {
-                      label = "rootfs_data";
+                      label = "userdata";
                       reg = <0x04680000 0x02ec0000>;
                   };
               };
@@ -559,6 +559,21 @@ jobs:
                   reg = <0x0000 0 0 0 0>;
                   nvmem-cells = <&eeprom_fpt0>, <&macaddr_bootloader_ff48 0>;
                   nvmem-cell-names = "eeprom", "mac-address";
+
+                  #address-cells = <1>;
+                  #size-cells = <0>;
+
+                  band@0 {
+                      reg = <0>;
+                      nvmem-cells = <&macaddr_bootloader_ff48 0>;
+                      nvmem-cell-names = "mac-address";
+                  };
+
+                  band@1 {
+                      reg = <1>;
+                      nvmem-cells = <&macaddr_bootloader_ff48 1>;
+                      nvmem-cell-names = "mac-address";
+                  };
               };
           };
           """
@@ -575,6 +590,10 @@ jobs:
           grep -q 'linux,usable-memory-range = <0x00020000 0x0ffe0000>;' "$DTS"
           grep -q 'macaddr_bootloader_ff48: macaddr@ff48' "$DTS"
           grep -q 'eeprom_fpt0: eeprom@0' "$DTS"
+          grep -q 'reg = <0x00000000 0x00004da8>;' "$DTS"
+          grep -q 'label = "userdata";' "$DTS"
+          ! grep -q 'label = "rootfs_data";' "$DTS"
+          grep -q 'band@1 {' "$DTS"
           grep -q 'bosa-tx-disable' "$DTS"
           grep -q 'gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;' "$DTS"
           grep -q 'gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;' "$DTS"
@@ -601,6 +620,7 @@ jobs:
             cp -a ci/overlay/. files/
           fi
           test -s files/usr/share/ac1000hi/mt7615_eeprom.bin
+          [ "$(stat -c '%s' files/usr/share/ac1000hi/mt7615_eeprom.bin)" -eq 19880 ]
 
       - name: Install Wi-Fi EEPROM flashing helper
         shell: bash
@@ -892,6 +912,27 @@ jobs:
           uci set firewall.guest_portal.target='ACCEPT'
 
           uci commit firewall
+
+          # System identity, Vietnam timezone and calm Wi-Fi LED triggers (solid radio state)
+          uci set system.@system[0].hostname='AC1000HI'
+          uci set system.@system[0].zonename='Asia/Ho_Chi_Minh'
+          uci set system.@system[0].timezone='ICT-7'
+
+          uci set system.led_mt76_phy0='led'
+          uci set system.led_mt76_phy0.name='mt76-phy0'
+          uci set system.led_mt76_phy0.sysfs='mt76-phy0'
+          uci set system.led_mt76_phy0.trigger='phy0radio'
+
+          uci set system.led_mt76_phy1='led'
+          uci set system.led_mt76_phy1.name='mt76-phy1'
+          uci set system.led_mt76_phy1.sysfs='mt76-phy1'
+          uci set system.led_mt76_phy1.trigger='phy1radio'
+
+          uci set system.led_wlan_green='led'
+          uci set system.led_wlan_green.name='wlan-green'
+          uci set system.led_wlan_green.sysfs='green:wlan'
+          uci set system.led_wlan_green.trigger='phy0radio'
+          uci commit system
           exit 0
           NET_EOF
 
@@ -1020,6 +1061,7 @@ jobs:
           PATCH_DIR="target/linux/econet/patches-6.18"
           PATCH_FILE="$PATCH_DIR/999-en751221-zboot-kernel-load-address.patch"
           DSA_PATCH_FILE="$PATCH_DIR/990-en751221-mt7530-dsa-deps.patch"
+          DSA_TAG_PATCH_FILE="$PATCH_DIR/991-en751221-dsa-tag-mtk-cascaded.patch"
           mkdir -p "$PATCH_DIR"
           cat > "$DSA_PATCH_FILE" <<'PATCH'
           --- a/net/dsa/Kconfig
@@ -1035,6 +1077,21 @@ jobs:
           PATCH
           grep -Fq 'select PCS_MTK_LYNXI' "$DSA_PATCH_FILE"
           grep -Fq 'select REGMAP_IRQ' "$DSA_PATCH_FILE"
+
+          cat > "$DSA_TAG_PATCH_FILE" <<'PATCH'
+          --- a/net/dsa/tag_mtk.c
+          +++ b/net/dsa/tag_mtk.c
+          @@ -87,6 +87,8 @@
+           
+           	skb->dev = dsa_conduit_find_user(dev, 0, port);
+           	if (!skb->dev)
+          +		skb->dev = dsa_conduit_find_user(dev, 1, port);
+          +	if (!skb->dev)
+           		return NULL;
+           
+           	dsa_default_offload_fwd_mark(skb);
+          PATCH
+          grep -Fq 'dsa_conduit_find_user(dev, 1, port)' "$DSA_TAG_PATCH_FILE"
 
           cat > "$PATCH_FILE" <<'PATCH'
           --- a/arch/mips/econet/Platform
@@ -1230,7 +1287,7 @@ jobs:
             DEVICE_DTS := en751221_generic
             KERNEL_INITRAMFS := kernel-bin | append-dtb
             IMAGES := tclinux.trx
-            IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx
+            IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx | pad-rootfs
           endef
           TARGET_DEVICES += en751221_generic
           """
@@ -1241,7 +1298,7 @@ jobs:
               raise SystemExit("Could not locate Device/en751221_generic block")
           p.write_text(s2)
           PY
-          grep -q 'IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx' target/linux/econet/image/en751221.mk
+          grep -q 'IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx | pad-rootfs' target/linux/econet/image/en751221.mk
 
       - name: Install OpenWrt AccessGate packages and openNDS config
         shell: bash
@@ -1255,6 +1312,7 @@ jobs:
           cat > files/etc/config/opennds <<'EOF'
           config opennds 'setup'
               option enabled '1'
+              option auto_run '1'
               option gatewayinterface 'br-guest'
               option gatewayport '2050'
               option login_option_enabled '3'
@@ -1270,6 +1328,7 @@ jobs:
           sh -n package/custom/accessgate/files/usr/lib/accessgate/fas_portal.sh
           sh -n package/custom/accessgate/files/usr/lib/accessgate/binauth.sh
           sh -n package/custom/accessgate/files/usr/lib/accessgate/tc_apply.sh
+          grep -q "option auto_run '1'" files/etc/config/opennds
           grep -q "option gatewayinterface 'br-guest'" files/etc/config/opennds
           grep -q "option binauth '/usr/lib/accessgate/binauth.sh'" files/etc/config/opennds
 
@@ -1292,6 +1351,7 @@ jobs:
           grep -q 'eeprom_fpt0' "$DTS"
           grep -q 'bosa-tx-disable' "$DTS"
           test -s files/usr/share/ac1000hi/mt7615_eeprom.bin
+          [ "$(stat -c '%s' files/usr/share/ac1000hi/mt7615_eeprom.bin)" -eq 19880 ]
           test -x files/etc/uci-defaults/99-ac1000hi-network
           test -x files/etc/uci-defaults/99-ac1000hi-wireless
           test -x files/etc/uci-defaults/99-ac1000hi-wireguard
@@ -1315,6 +1375,7 @@ jobs:
           CONFIG_PACKAGE_apk-mbedtls=y
           CONFIG_BUSYBOX_CUSTOM=y
           CONFIG_BUSYBOX_CONFIG_DEVMEM=y
+          CONFIG_KERNEL_DEVMEM=y
 
           CONFIG_PACKAGE_base-files=y
           CONFIG_PACKAGE_netifd=y
@@ -1487,6 +1548,7 @@ jobs:
               sha256sum target/linux/econet/dts/en751221_generic.dts
               sha256sum target/linux/econet/en751221/config-6.18
               sha256sum target/linux/econet/patches-6.18/990-en751221-mt7530-dsa-deps.patch
+              sha256sum target/linux/econet/patches-6.18/991-en751221-dsa-tag-mtk-cascaded.patch
               sha256sum target/linux/econet/patches-6.18/999-en751221-zboot-kernel-load-address.patch
               sha256sum target/linux/econet/image/en751221.mk
               sha256sum target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_tclinux.c
@@ -1555,10 +1617,15 @@ jobs:
           grep -qxF '# CONFIG_NET_DSA_MT7530 is not set' "$KERNEL_CONFIG"
           grep -qxF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$KERNEL_CONFIG"
           grep -qxF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$KERNEL_CONFIG"
+          grep -qxF 'CONFIG_DEVMEM=y' "$KERNEL_CONFIG"
 
           PLATFORM_FILE="$(find build_dir -type f -path '*/arch/mips/econet/Platform' -print | head -n 1)"
           test -n "$PLATFORM_FILE"
           grep -Fq '0xffffffff85000000' "$PLATFORM_FILE"
+
+          TAG_MTK_FILE="$(find build_dir -type f -path '*/net/dsa/tag_mtk.c' -print | head -n 1)"
+          test -n "$TAG_MTK_FILE"
+          grep -Fq 'dsa_conduit_find_user(dev, 1, port)' "$TAG_MTK_FILE"
 
       - name: Pre-build final validation
         shell: bash
@@ -1575,7 +1642,7 @@ jobs:
           grep -qF 'compatible = "econet,en751221-gswitch";' "$DTSI"
           grep -qF 'CONFIG_ZBOOT_LOAD_ADDRESS=0x80020000' "$CONFIG"
           grep -qF 'CONFIG_MTD_SPLIT_TCLINUX_FW=y' "$CONFIG"
-          grep -q 'IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx' "$IMAGE_MK"
+          grep -q 'IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx | pad-rootfs' "$IMAGE_MK"
           echo "ALL EN751221 PRE-BUILD VALIDATIONS PASSED"
 
       - name: Build OpenWrt
@@ -1624,9 +1691,14 @@ jobs:
           if b[:4] != b'2RDH':
               raise SystemExit(f'bad tclinux magic: {b[:4]!r}')
           _magic, hdrlen, total_len, crc, _ver, _cust, kernel_len, rootfs_len, romfile_len = struct.unpack('>4sIII32s32sIII', b[:92])
-          if hdrlen != 256 or total_len != len(b):
-              raise SystemExit('invalid tclinux header sizes')
-          print(f'header: total={total_len} kernel={kernel_len} rootfs={rootfs_len} romfile={romfile_len}')
+          expected_len = ((total_len + 0x1ffff) & ~0x1ffff) + 4
+          if hdrlen != 256 or total_len != (hdrlen + kernel_len + rootfs_len) or len(b) != expected_len or b[-4:] != b'\xde\xad\xc0\xde':
+              raise SystemExit(
+                  f'invalid padded tclinux header/eof: hdrlen={hdrlen} total={total_len} '
+                  f'kernel={kernel_len} rootfs={rootfs_len} file_len={len(b)} '
+                  f'expected_len={expected_len} tail={b[-4:].hex()}'
+              )
+          print(f'header: total={total_len} padded_file={len(b)} kernel={kernel_len} rootfs={rootfs_len} romfile={romfile_len} eof={b[-4:].hex()}')
           PY
 
           sha256sum "$TRX" | tee "$TRX.sha256"
